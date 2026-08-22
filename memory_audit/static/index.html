@@ -1,0 +1,645 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Audit</title>
+<style>
+  /* ---------- tokens ---------- */
+  :root {
+    color-scheme: dark;
+    --ink: #eef1f6;
+    --ink-dim: rgba(238, 241, 246, 0.64);
+    --ink-faint: rgba(238, 241, 246, 0.38);
+    --void: #0a0d13;
+    --void-2: #12151e;
+    /* ambient lift for the ground plane -- near-neutral, a surface catching light,
+       not a coloured light source. Glass needs tonal variation behind it to read as
+       glass; saturated blooms read as decoration. */
+    --ground-lift: #151925;
+    --glass-fill: rgba(255, 255, 255, 0.055);
+    --glass-fill-hi: rgba(255, 255, 255, 0.09);
+    --glass-fill-hover: rgba(255, 255, 255, 0.09);
+    --glass-edge: rgba(255, 255, 255, 0.14);
+    --glass-edge-bright: rgba(255, 255, 255, 0.34);
+    --solid-surface: #1a1d27;
+    --solid-surface-hi: #21242f;
+    --accent: #e8b26a;
+    --accent-ink: #241a08;
+    --flag-stale: #d9a441;
+    --flag-contradicted: #cf8ec2;
+    --flag-overshare: #e08a63;
+    --flag-credential: #e2665f;
+    --flag-unverifiable: #93a3e6;
+    --flag-error: #9aa1ad;
+    --danger: #e2665f;
+    --radius-card: 22px;
+    --radius-pill: 999px;
+    --ease-settle: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --ink: #1b1e27;
+      --ink-dim: rgba(27, 30, 39, 0.64);
+      --ink-faint: rgba(27, 30, 39, 0.4);
+      --void: #eef1f7;
+      --void-2: #e3e7f0;
+      --ground-lift: #f6f8fc;
+      --glass-fill: rgba(255, 255, 255, 0.55);
+      --glass-fill-hi: rgba(255, 255, 255, 0.78);
+      --glass-fill-hover: rgba(255, 255, 255, 0.7);
+      --glass-edge: rgba(20, 22, 30, 0.10);
+      --glass-edge-bright: rgba(255, 255, 255, 0.9);
+      --solid-surface: #ffffff;
+      --solid-surface-hi: #f7f8fb;
+      --accent-ink: #241a08;
+    }
+  }
+
+  /* reduced transparency: glass becomes solid, never unreadable */
+  @media (prefers-reduced-transparency: reduce) {
+    :root {
+      --glass-fill: var(--solid-surface);
+      --glass-fill-hi: var(--solid-surface-hi);
+      --glass-fill-hover: var(--solid-surface-hi);
+      --glass-edge: var(--ink-faint);
+    }
+    .card, .toolbar, .chip, .panel, .masthead-card { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background: var(--void);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    line-height: 1.5;
+  }
+  /* fixed gradient on its own layer, not background-attachment:fixed -- that property
+     has a long history of repaint/compositing glitches on scroll (goes solid black in
+     some engines, notably with blur/filter effects nearby), a plain fixed-position
+     element behind everything is the robust version of the same effect */
+  .scene {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    /* a ground plane, not a light show: one near-neutral vertical falloff, as if the
+       surface is lit from above. Depth in this UI comes from the stacked glass layers,
+       their blur and their shadows -- not from colour bloomed behind them. */
+    background-image: linear-gradient(180deg, var(--ground-lift) 0%, var(--void) 58%);
+  }
+
+  a { color: inherit; }
+  button, input, textarea { font: inherit; color: inherit; }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+    border-radius: 6px;
+  }
+
+  .wrap { max-width: 760px; margin: 0 auto; padding: 56px 20px 120px; }
+
+  /* ---------- masthead ---------- */
+  .masthead { padding: 8px 4px 36px; }
+  .eyebrow {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    margin: 0 0 14px;
+  }
+  h1 {
+    font-family: ui-serif, Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+    font-weight: 500;
+    font-size: clamp(30px, 5vw, 42px);
+    line-height: 1.12;
+    letter-spacing: -0.01em;
+    margin: 0 0 14px;
+  }
+  .summary { color: var(--ink-dim); font-size: 14.5px; margin: 0; max-width: 52ch; }
+  .summary strong { color: var(--ink); font-weight: 600; }
+
+  /* ---------- toolbar ---------- */
+  .toolbar {
+    position: sticky;
+    top: 16px;
+    z-index: 5;
+    background: var(--glass-fill);
+    backdrop-filter: blur(28px) saturate(150%);
+    -webkit-backdrop-filter: blur(28px) saturate(150%);
+    border: 1px solid var(--glass-edge);
+    border-radius: 20px;
+    box-shadow: inset 0 1px 0 var(--glass-edge-bright), 0 18px 40px -22px rgba(0,0,0,0.55);
+    padding: 14px 16px;
+    margin-bottom: 28px;
+  }
+  .search-row { display: flex; gap: 8px; margin-bottom: 10px; }
+  #search {
+    flex: 1;
+    background: rgba(127,127,127,0.12);
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--radius-pill);
+    padding: 9px 16px;
+    font-size: 14px;
+  }
+  #search::placeholder { color: var(--ink-faint); }
+
+  .chip-rows { display: flex; flex-direction: column; gap: 8px; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip-row-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); align-self: center; margin-right: 2px; min-width: 58px; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: rgba(127,127,127,0.10);
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--radius-pill);
+    padding: 5px 12px;
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: background 160ms var(--ease-settle), border-color 160ms var(--ease-settle), transform 160ms var(--ease-settle);
+  }
+  .chip:hover { background: var(--glass-fill-hover); }
+  .chip[aria-pressed="true"] {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  .chip .count { opacity: 0.7; font-variant-numeric: tabular-nums; }
+
+  .export-row { display: flex; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--glass-edge); }
+  .btn {
+    background: rgba(127,127,127,0.12);
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--radius-pill);
+    padding: 7px 14px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 160ms var(--ease-settle), transform 160ms var(--ease-settle);
+  }
+  .btn:hover { background: var(--glass-fill-hover); }
+  .btn:active { transform: scale(0.97); }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  .btn.danger { color: var(--danger); }
+
+  /* ---------- cards ---------- */
+  #cards { display: flex; flex-direction: column; gap: 16px; }
+
+  .card {
+    position: relative;
+    display: flex;
+    background: linear-gradient(165deg, var(--glass-fill-hi), var(--glass-fill));
+    backdrop-filter: blur(26px) saturate(150%);
+    -webkit-backdrop-filter: blur(26px) saturate(150%);
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--radius-card);
+    box-shadow: inset 0 1px 0 var(--glass-edge-bright), 0 24px 48px -28px rgba(0,0,0,0.6), 0 2px 10px -4px rgba(0,0,0,0.35);
+    overflow: hidden;
+    opacity: 0;
+    transform: translateY(10px);
+    animation: settle 520ms var(--ease-settle) forwards;
+  }
+  @keyframes settle { to { opacity: 1; transform: translateY(0); } }
+
+  .spine { width: 5px; flex: none; background: var(--spine-color, var(--ink-faint)); }
+  .spine-claude_code { --spine-color: #7fa6e0; }
+  .spine-claude_md { --spine-color: #e8b26a; }
+  .spine-cursor_rules { --spine-color: #7fd6b0; }
+  .spine-chatgpt_export { --spine-color: #9fe07f; }
+  .spine-claude_export { --spine-color: #d09fe8; }
+  .spine-fixture { --spine-color: #cccccc; }
+
+  .card-body { flex: 1; min-width: 0; padding: 16px 18px 14px; }
+
+  .card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .source-tag {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--ink-dim);
+  }
+  .dot { color: var(--ink-faint); }
+  .date { font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+
+  .pill { border-radius: var(--radius-pill); padding: 2px 10px; font-size: 11.5px; font-weight: 600; }
+  .cat-fact { background: rgba(127,166,224,0.18); color: #9dbdec; }
+  .cat-preference { background: rgba(232,178,106,0.18); color: #e8b26a; }
+  .cat-inference-about-user { background: rgba(147,163,230,0.2); color: #adb8ee; }
+  .cat-user-recorded-conclusion { background: rgba(178,153,214,0.18); color: #c9b3ea; }
+  .cat-project { background: rgba(127,214,176,0.18); color: #93e0bf; }
+  .cat-credential-adjacent { background: rgba(226,102,95,0.2); color: #f0928c; }
+  .cat-sensitive { background: rgba(224,138,99,0.2); color: #f0a67e; }
+  .cat-unclassified { background: rgba(154,161,173,0.16); color: var(--ink-faint); font-style: italic; font-weight: 500; }
+
+  .path {
+    margin: 2px 0 8px;
+    font-size: 13.5px;
+    color: var(--ink-dim);
+    word-break: break-all;
+  }
+
+  .flags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .flag-chip { display: inline-flex; align-items: center; gap: 4px; border-radius: var(--radius-pill); padding: 2px 10px 2px 8px; font-size: 11px; font-weight: 600; }
+  .flag-chip .swatch { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .flag-stale { background: rgba(217,164,65,0.15); color: var(--flag-stale); }
+  .flag-contradicted { background: rgba(207,142,194,0.15); color: var(--flag-contradicted); }
+  .flag-overshare { background: rgba(224,138,99,0.15); color: var(--flag-overshare); }
+  .flag-credential-adjacent { background: rgba(226,102,95,0.15); color: var(--flag-credential); }
+  .flag-unverifiable { background: rgba(147,163,230,0.15); color: var(--flag-unverifiable); }
+  .flag-classify_error { background: rgba(154,161,173,0.12); color: var(--flag-error); }
+
+  .cred-notice {
+    display: flex; align-items: center; gap: 8px;
+    background: rgba(226,102,95,0.10);
+    border: 1px solid rgba(226,102,95,0.28);
+    border-radius: 12px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    color: #f0a29c;
+    margin-bottom: 10px;
+  }
+  .cred-notice svg { flex: none; width: 14px; height: 14px; }
+
+  .raw {
+    margin: 0 0 8px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-dim);
+    background: rgba(0,0,0,0.16);
+    border: 1px solid var(--glass-edge);
+    border-radius: 12px;
+    padding: 10px 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 4.7em;
+    overflow: hidden;
+  }
+  .raw.expanded { max-height: none; }
+
+  .expand-toggle {
+    background: none; border: none; padding: 0; margin: 0 0 12px;
+    color: var(--ink-faint);
+    font-size: 12px;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .expand-toggle:hover { color: var(--ink-dim); }
+
+  .decision-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--glass-edge); margin-top: 4px; padding-top: 10px; }
+  .decision-status { font-size: 12px; color: var(--accent); font-weight: 600; margin-right: auto; }
+  .mini-btn {
+    background: transparent;
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--radius-pill);
+    padding: 5px 12px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 140ms var(--ease-settle);
+  }
+  .mini-btn:hover { background: var(--glass-fill-hover); }
+  .mini-btn.danger { color: var(--danger); border-color: rgba(226,102,95,0.35); }
+
+  .panel {
+    margin-top: 10px;
+    background: rgba(0,0,0,0.14);
+    border: 1px solid var(--glass-edge);
+    border-radius: 14px;
+    padding: 12px;
+  }
+  .panel textarea, .panel input[type="text"] {
+    width: 100%;
+    background: rgba(127,127,127,0.1);
+    border: 1px solid var(--glass-edge);
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 13px;
+    margin-bottom: 8px;
+    resize: vertical;
+  }
+  .panel textarea { min-height: 64px; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  .panel code { font-family: ui-monospace, "SF Mono", Menlo, monospace; background: rgba(127,127,127,0.14); padding: 1px 5px; border-radius: 5px; word-break: break-all; }
+  .panel-actions { display: flex; gap: 8px; }
+  .panel-error { color: var(--danger); font-size: 12px; margin: 6px 0 0; }
+  .panel-note { font-size: 12px; color: var(--ink-faint); margin: 0 0 8px; }
+
+  /* ---------- empty / loading ---------- */
+  .state-msg { text-align: center; padding: 60px 20px; color: var(--ink-dim); }
+  .state-msg h2 { font-family: ui-serif, Georgia, serif; font-weight: 500; font-size: 20px; color: var(--ink); margin: 0 0 8px; }
+  .state-msg code { font-family: ui-monospace, "SF Mono", Menlo, monospace; background: rgba(127,127,127,0.14); padding: 2px 6px; border-radius: 6px; }
+
+  footer { text-align: center; color: var(--ink-faint); font-size: 12px; padding: 40px 20px 0; }
+</style>
+</head>
+<body>
+<div class="scene"></div>
+<div class="wrap">
+  <header class="masthead">
+    <p class="eyebrow">A file, kept on you</p>
+    <h1>What your assistants remember</h1>
+    <p class="summary" id="summary">Reading sources…</p>
+  </header>
+
+  <div class="toolbar" role="region" aria-label="Filter and search">
+    <div class="search-row">
+      <input type="search" id="search" placeholder="Search raw text or path…" aria-label="Search memory items">
+    </div>
+    <div class="chip-rows">
+      <div class="chip-row" id="sourceChips" role="group" aria-label="Filter by source"></div>
+      <div class="chip-row" id="categoryChips" role="group" aria-label="Filter by category"></div>
+      <div class="chip-row" id="flagChips" role="group" aria-label="Filter by flag"></div>
+    </div>
+    <div class="export-row">
+      <button class="btn" id="exportJson">Export JSON</button>
+      <button class="btn" id="exportRedacted">Export redacted (safe to share)</button>
+      <button class="btn" id="clearFilters">Clear filters</button>
+    </div>
+  </div>
+
+  <main id="cards" aria-live="polite"></main>
+  <div id="stateMsg" class="state-msg" hidden></div>
+
+  <footer>Served from 127.0.0.1, nowhere else. Nothing here leaves this machine.</footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const LOCK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>';
+
+  const SOURCE_LABELS = {
+    claude_code: "Claude Code memory",
+    claude_md: "CLAUDE.md",
+    cursor_rules: "Cursor rules",
+    chatgpt_export: "ChatGPT export",
+    claude_export: "Claude export",
+    fixture: "Demo profile",
+  };
+
+  const FLAG_LABELS = {
+    stale: "stale",
+    contradicted: "contradicted",
+    overshare: "overshare",
+    "credential-adjacent": "credential-adjacent",
+    unverifiable: "unverifiable",
+    classify_error: "not classified",
+  };
+
+  let allItems = [];
+  const filters = { search: "", sources: new Set(), categories: new Set(), flags: new Set() };
+  const expanded = new Set();
+  const openPanel = new Map(); // id -> "correct" | "delete"
+  const panelError = new Map();
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const cardsEl = $("#cards");
+  const stateMsgEl = $("#stateMsg");
+
+  function esc(str) {
+    return String(str ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  async function load() {
+    try {
+      const res = await fetch("/api/items");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      allItems = await res.json();
+    } catch (e) {
+      stateMsgEl.hidden = false;
+      stateMsgEl.innerHTML = `<h2>Couldn't load items</h2><p>${esc(e.message)}. Is <code>memory-audit serve</code> still running?</p>`;
+      return;
+    }
+    buildChips();
+    render();
+  }
+
+  function countBy(key, pred) {
+    const counts = new Map();
+    for (const it of allItems) {
+      const vals = key === "flags" ? it.flags : [it[key]];
+      for (const v of vals) {
+        if (!v) continue;
+        if (pred && !pred(v)) continue;
+        counts.set(v, (counts.get(v) || 0) + 1);
+      }
+    }
+    return counts;
+  }
+
+  function buildChips() {
+    buildChipRow("sourceChips", countBy("source"), filters.sources, (v) => SOURCE_LABELS[v] || v);
+    buildChipRow("categoryChips", countBy("category"), filters.categories, (v) => v);
+    buildChipRow("flagChips", countBy("flags"), filters.flags, (v) => FLAG_LABELS[v] || v);
+  }
+
+  function buildChipRow(id, counts, activeSet, labelFn) {
+    const el = $("#" + id);
+    const entries = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    if (!entries.length) { el.innerHTML = ""; return; }
+    el.innerHTML = entries.map(([v, n]) => `
+      <button type="button" class="chip" data-row="${id}" data-value="${esc(v)}" aria-pressed="${activeSet.has(v)}">
+        ${esc(labelFn(v))} <span class="count">${n}</span>
+      </button>`).join("");
+    el.querySelectorAll(".chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const v = btn.dataset.value;
+        activeSet.has(v) ? activeSet.delete(v) : activeSet.add(v);
+        btn.setAttribute("aria-pressed", activeSet.has(v));
+        render();
+      });
+    });
+  }
+
+  function matches(it) {
+    if (filters.sources.size && !filters.sources.has(it.source)) return false;
+    if (filters.categories.size && !filters.categories.has(it.category)) return false;
+    if (filters.flags.size && !it.flags.some((f) => filters.flags.has(f))) return false;
+    if (filters.search) {
+      const s = filters.search.toLowerCase();
+      if (!it.raw_text.toLowerCase().includes(s) && !it.path.toLowerCase().includes(s)) return false;
+    }
+    return true;
+  }
+
+  function render() {
+    const list = allItems.filter(matches);
+    $("#summary").innerHTML = allItems.length
+      ? `<strong>${allItems.length}</strong> things across <strong>${new Set(allItems.map(i => i.source)).size}</strong> sources` +
+        (list.length !== allItems.length ? ` — showing <strong>${list.length}</strong>` : "") + `. Read-only; corrections live in an overlay, never the source.`
+      : "";
+
+    if (!allItems.length) {
+      stateMsgEl.hidden = false;
+      stateMsgEl.innerHTML = `<h2>Nothing found</h2><p>No sources on this machine matched. Try <code>memory-audit serve --fixture</code> for a demo profile.</p>`;
+      cardsEl.innerHTML = "";
+      return;
+    }
+    if (!list.length) {
+      stateMsgEl.hidden = false;
+      stateMsgEl.innerHTML = `<h2>No matches</h2><p>Nothing matches the current filters.</p>`;
+      cardsEl.innerHTML = "";
+      return;
+    }
+    stateMsgEl.hidden = true;
+    cardsEl.innerHTML = list.map(cardHtml).join("");
+  }
+
+  function cardHtml(it) {
+    const isExpanded = expanded.has(it.id);
+    const preview = it.raw_text;
+    const panel = openPanel.get(it.id);
+    const err = panelError.get(it.id);
+
+    return `
+    <article class="card" data-id="${esc(it.id)}">
+      <div class="spine spine-${esc(it.source)}"></div>
+      <div class="card-body">
+        <div class="card-head">
+          <span class="source-tag">${esc(SOURCE_LABELS[it.source] || it.source)}</span>
+          <span class="dot">·</span>
+          <span class="pill cat-${esc(it.category || "unclassified")}">${esc(it.category || "unclassified")}</span>
+          <span class="dot">·</span>
+          <span class="date">${esc(it.created_at || "date unknown")}</span>
+        </div>
+        <p class="path">${esc(it.path)}</p>
+        ${it.flags.length ? `<div class="flags">${it.flags.map(flagChip).join("")}</div>` : ""}
+        ${it.credential_locations.length ? `
+          <div class="cred-notice">${LOCK_SVG}
+            <span>Credential-adjacent value found at ${it.credential_locations.map(esc).join(", ")} — never shown, never sent to the model.</span>
+          </div>` : ""}
+        <pre class="raw${isExpanded ? " expanded" : ""}">${esc(preview)}</pre>
+        <button type="button" class="expand-toggle" data-action="toggle">${isExpanded ? "Show less" : "Show full text"}</button>
+        <div class="decision-row">
+          ${it.decision ? `<span class="decision-status">Marked: ${esc(it.decision)}${it.note ? " — " + esc(it.note) : ""}</span>` : ""}
+          <button type="button" class="mini-btn" data-action="keep">Keep</button>
+          <button type="button" class="mini-btn" data-action="correct">Correct</button>
+          <button type="button" class="mini-btn" data-action="redact">Redact</button>
+          <button type="button" class="mini-btn danger" data-action="delete">Delete request…</button>
+        </div>
+        ${panel === "correct" ? `
+          <div class="panel">
+            <p class="panel-note">Saved to the overlay only — the source file is never touched.</p>
+            <textarea data-field="corrected" placeholder="What should this actually say?">${esc(it.corrected_text || "")}</textarea>
+            <input type="text" data-field="note" placeholder="Note (optional)" value="${esc(it.note || "")}">
+            <div class="panel-actions">
+              <button type="button" class="btn primary" data-action="submit-correct">Save correction</button>
+              <button type="button" class="btn" data-action="cancel">Cancel</button>
+            </div>
+            ${err ? `<p class="panel-error">${esc(err)}</p>` : ""}
+          </div>` : ""}
+        ${panel === "delete" ? `
+          <div class="panel">
+            <p class="panel-note">This asks the tool to delete the source file itself — not the overlay. Type the exact path to confirm:</p>
+            <p><code>${esc(it.path)}</code></p>
+            <input type="text" data-field="confirm" placeholder="Paste or type the path exactly">
+            <div class="panel-actions">
+              <button type="button" class="btn danger" data-action="submit-delete">Confirm delete</button>
+              <button type="button" class="btn" data-action="cancel">Cancel</button>
+            </div>
+            ${err ? `<p class="panel-error">${esc(err)}</p>` : ""}
+          </div>` : ""}
+      </div>
+    </article>`;
+  }
+
+  function flagChip(f) {
+    return `<span class="flag-chip flag-${esc(f)}"><span class="swatch"></span>${esc(FLAG_LABELS[f] || f)}</span>`;
+  }
+
+  async function postJson(url, body) {
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  async function decide(id, decision, note, corrected_text) {
+    const it = allItems.find((i) => i.id === id);
+    await postJson("/api/decision", { id, decision, note: note || null, corrected_text: corrected_text || null });
+    it.decision = decision;
+    it.note = note || null;
+    it.corrected_text = corrected_text || null;
+    openPanel.delete(id);
+    panelError.delete(id);
+    render();
+  }
+
+  cardsEl.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const card = e.target.closest(".card");
+    const id = card.dataset.id;
+    const action = btn.dataset.action;
+
+    if (action === "toggle") {
+      expanded.has(id) ? expanded.delete(id) : expanded.add(id);
+      render();
+    } else if (action === "keep") {
+      decide(id, "keep");
+    } else if (action === "redact") {
+      decide(id, "redact");
+    } else if (action === "correct") {
+      openPanel.set(id, "correct"); render();
+    } else if (action === "delete") {
+      openPanel.set(id, "delete"); render();
+    } else if (action === "cancel") {
+      openPanel.delete(id); panelError.delete(id); render();
+    } else if (action === "submit-correct") {
+      const note = card.querySelector('[data-field="note"]').value.trim();
+      const corrected = card.querySelector('[data-field="corrected"]').value.trim();
+      try { await decide(id, "correct", note, corrected); }
+      catch (err) { panelError.set(id, err.message); render(); }
+    } else if (action === "submit-delete") {
+      const confirmVal = card.querySelector('[data-field="confirm"]').value.trim();
+      const it = allItems.find((i) => i.id === id);
+      try {
+        await postJson("/api/delete-from-source", { path: it.path, confirm_path: confirmVal });
+        openPanel.delete(id); panelError.delete(id);
+        await decide(id, "delete-requested");
+      } catch (err) {
+        panelError.set(id, err.message); render();
+      }
+    }
+  });
+
+  $("#search").addEventListener("input", (e) => { filters.search = e.target.value; render(); });
+  $("#clearFilters").addEventListener("click", () => {
+    filters.search = ""; filters.sources.clear(); filters.categories.clear(); filters.flags.clear();
+    $("#search").value = "";
+    buildChips(); render();
+  });
+
+  async function exportData(redacted) {
+    const res = await fetch("/api/items" + (redacted ? "?redacted=1" : ""));
+    const data = await res.json();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = redacted ? "memory-audit-redacted.json" : "memory-audit-export.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+  $("#exportJson").addEventListener("click", () => exportData(false));
+  $("#exportRedacted").addEventListener("click", () => exportData(true));
+
+  load();
+})();
+</script>
+</body>
+</html>
